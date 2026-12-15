@@ -254,7 +254,7 @@ ALICE-Law の `scripts/gen-law-readme-block.py` が ALICE-Law `44a0dfb2cef0` と
 | G12 public-repo-text-rules | 適合 | the CI job fetches ALICE-Law's own scripts/public_text_check.py at the revision named in .github/public-text-pin and refuses it unless its SHA-256 is the one … |
 | G13 no-unspecified-order | 適合 | no parallel reduction over floats exists, so the ordered-reduction test with two thread counts has nothing to test; the lint keeps it that way. … |
 | G14 float-environment-invariants | 適合 | the static scan covers the files of this repository and the dynamic check covers the builds CI runs on ubuntu and macOS; a flag passed by a build outside this … |
-| G15 surface-claims | 未申告 |  |
+| G15 surface-claims | 未確認 | not adopted yet: this repository's CI does not run ALICE-Law's scripts/surface_claims_check.py, and [package.metadata.alice] surfaces is not declared. … |
 
 ### feature と保証の範囲
 
