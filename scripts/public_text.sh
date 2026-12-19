@@ -31,8 +31,67 @@
 #   commit, the root included. When the remote has other branches but none of them
 #   was fetched, the commits cannot be told apart: exit 2 (CI fetches every head)
 #   --plan: print what would be read (the mode, the refs, the commit count) and exit
+#   mirror <dir> <rev>...: fetch those ALICE-Law revisions into a bare repository at <dir>, the one network
+#   step (the tests and the check then read PUBLIC_TEXT_LAW=file://<dir>, so a stalled connection is one
+#   message here, not a test that hangs)
+# env: PUBLIC_TEXT_LAW (where ALICE-Law is fetched from, default its GitHub URL), PUBLIC_TEXT_FETCH_SECONDS
+#   (a fetch that has not finished by then is stopped and exits 2 naming it, default 120)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+law=${PUBLIC_TEXT_LAW:-https://github.com/ext-sakamoro/ALICE-Law}
+fetch_seconds=${PUBLIC_TEXT_FETCH_SECONDS:-120}
+if [[ ! "$fetch_seconds" =~ ^[1-9][0-9]*$ ]]; then
+  echo "PUBLIC_TEXT_FETCH_SECONDS=$fetch_seconds: needs a whole number of seconds above 0" >&2
+  exit 2
+fi
+
+# `git -C <repo> fetch` of <rev>... from $law, stopped after $fetch_seconds: git has no connect timeout of its
+# own (a connection that is accepted and never answered waits as long as the transport does). The fetch runs in
+# its own process group so the stop also reaches the transport helper it starts
+law_fetch() {
+  local repo=$1; shift
+  set -m
+  git -C "$repo" fetch -q --depth 1 "$law" "$@" &
+  local pid=$!
+  set +m
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ "$waited" -ge $((fetch_seconds * 10)) ]]; then
+      kill -TERM -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo "fetching ALICE-Law $* from $law did not finish in ${fetch_seconds} s (PUBLIC_TEXT_FETCH_SECONDS): stopped" >&2
+      return 124
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  wait "$pid"
+}
+
+if [[ "${1:-}" == mirror ]]; then
+  dir=${2:-}
+  shift 2 || true
+  if [[ -z "$dir" || $# -eq 0 ]]; then
+    echo "usage: scripts/public_text.sh mirror <dir> <rev>..." >&2
+    exit 2
+  fi
+  for r in "$@"; do
+    if [[ ! "$r" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "mirror: $r is not a 40-hex revision" >&2
+      exit 2
+    fi
+  done
+  git init -q --bare "$dir"
+  law_fetch "$dir" "$@" || exit 2
+  for r in "$@"; do
+    git -C "$dir" cat-file -e "$r^{commit}" 2>/dev/null || { echo "mirror: $r was not fetched into $dir" >&2; exit 2; }
+    # keep each revision reachable for a later fetch of it from this mirror
+    git -C "$dir" update-ref "refs/pin/$r" "$r"
+  done
+  echo "mirror: $# revision(s) of ALICE-Law in $dir"
+  exit 0
+fi
 
 pin=.github/public-text-pin
 rev=$(awk '$1 == "rev" { print $2 }' "$pin")
@@ -91,7 +150,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git init -q "$tmp/law"
-git -C "$tmp/law" fetch -q --depth 1 https://github.com/ext-sakamoro/ALICE-Law "$rev"
+law_fetch "$tmp/law" "$rev" || exit 2
 git -C "$tmp/law" show FETCH_HEAD:scripts/public_text_check.py > "$tmp/public_text_check.py"
 got=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
   "$tmp/public_text_check.py")

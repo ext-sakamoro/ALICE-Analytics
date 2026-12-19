@@ -37,6 +37,15 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: '3.14'
+      # the one step that reaches the network: the ALICE-Law revisions the tests and the check read, each fetch
+      # stopped with a message if it does not finish (PUBLIC_TEXT_FETCH_SECONDS); the steps below read only this
+      - name: ALICE-Law revisions for the tests and the check
+        run: |
+          revs=$(python scripts/test_public_text.py --law-revs)
+          read -ra law_revs <<<"$revs"
+          [ "${#law_revs[@]}" -gt 0 ] || { echo "test_public_text.py --law-revs named no ALICE-Law revision" >&2; exit 1; }
+          scripts/public_text.sh mirror "$RUNNER_TEMP/alice-law.git" "${law_revs[@]}"
+          echo "PUBLIC_TEXT_LAW=file://$RUNNER_TEMP/alice-law.git" >> "$GITHUB_ENV"
       - name: Tests of scripts/public_text.sh (no network)
         run: python scripts/test_public_text.py
       - name: Public text (tree at HEAD, then the pushed commits)

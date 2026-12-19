@@ -2,7 +2,7 @@
 """Tests of scripts/public_text.sh.
 
 `PublicText` needs no network: what it cannot know to compare exits 2 (a malformed
-pin, a base that is not a commit), before anything is fetched. `Planted` fetches the
+pin, a base that is not a commit), before anything is fetched. `Planted` takes the
 checker at this repository's pin and shows it has teeth: a planted note link is a
 finding, and the same tree without it is clean with a non-zero file count. It takes the
 checker from this repository's pin (its `rev` and `sha256`) but not this repository's
@@ -12,18 +12,34 @@ line of its CHANGELOG is a finding where that line is absent). `SettingsApproval
 pin with that line and settings of its own, so the approval is exercised in every
 repository, whether or not it has settings.
 
+`Planted` and `SettingsApproval` read ALICE-Law from a local mirror, with git held to the file
+protocol, so a fetch from anywhere else fails at once instead of waiting on a connection. The
+mirror is PUBLIC_TEXT_LAW=file://<dir> when it is set (the Public text workflow builds it in one
+step, `scripts/public_text.sh mirror <dir>` with the revisions `--law-revs` prints); when it is
+not set (a local run, ALICE-Law's self-check of the shared tests, a holder's own preflight), the
+tests build that mirror once themselves with the same command, which is the one fetch they make
+and is stopped by its deadline; a mirror that cannot be built is one named failure, never a skip.
+`FetchDeadline` shows that a fetch which never finishes is stopped with a message, on a local
+listener that never answers, for the check, for `mirror` and for the tests' own build.
+
 The check itself (the checker at the pin on the tree and the commits) runs in the
 Public text workflow and in scripts/preflight.sh.
 
 usage: python3 scripts/test_public_text.py
+       python3 scripts/test_public_text.py --law-revs   (the ALICE-Law revisions the tests read)
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -93,6 +109,78 @@ NEW_SINCE_PIN = ("rev a5824065c35f161c07d5a158f21198fb198494ee\n"
                  "sha256 8ee9743011aaae3d684d6ea5b95fd6ae84fd55918f3ccf9881f006469130ef36\n")
 
 
+def law_revs() -> list[str]:
+    """The ALICE-Law revisions the tests read: this repository's pin, then the two named above"""
+    pin_rev = (ROOT / ".github" / "public-text-pin").read_text().split()[1]
+    revs = [pin_rev]
+    for pin in (EARLIER_PIN, NEW_SINCE_PIN):
+        r = pin.split()[1]
+        if r not in revs:
+            revs.append(r)
+    return revs
+
+
+class MirrorUnavailable(Exception):
+    """the tests' own mirror of ALICE-Law could not be built (the message says why)"""
+
+
+def build_mirror(dest: Path, source: str | None = None, seconds: str | None = None) -> None:
+    """Build the mirror the tests read at `dest` with `scripts/public_text.sh mirror` and the revisions
+    `law_revs` names. `source` is where ALICE-Law is fetched from (default the script's own) and `seconds`
+    the deadline (default the script's); raises MirrorUnavailable with the script's message when it fails"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.pop("PUBLIC_TEXT_LAW", None)
+    if source is not None:
+        env["PUBLIC_TEXT_LAW"] = source
+    if seconds is not None:
+        env["PUBLIC_TEXT_FETCH_SECONDS"] = seconds
+    p = subprocess.run(["bash", str(SCRIPT), "mirror", str(dest), *law_revs()], cwd=ROOT, env=env,
+                       capture_output=True, text=True, encoding="utf-8", timeout=600)
+    if p.returncode != 0:
+        raise MirrorUnavailable(f"building the tests' mirror of ALICE-Law at {dest} failed (rc {p.returncode}): "
+                                f"{(p.stdout + p.stderr).strip()}")
+
+
+_OWN_MIRROR: dict[str, str] = {}
+
+
+def own_mirror() -> str:
+    """The file:// url of the mirror these tests built themselves, built on first use (once per process)"""
+    if "url" not in _OWN_MIRROR:
+        if "error" in _OWN_MIRROR:
+            raise MirrorUnavailable(_OWN_MIRROR["error"])
+        tmp = tempfile.mkdtemp(prefix="public-text-law-")
+        atexit.register(shutil.rmtree, tmp, True)
+        try:
+            build_mirror(Path(tmp) / "alice-law.git")
+        except MirrorUnavailable as e:
+            _OWN_MIRROR["error"] = str(e)
+            raise
+        _OWN_MIRROR["url"] = "file://" + str(Path(tmp) / "alice-law.git")
+    return _OWN_MIRROR["url"]
+
+
+def mirror_env(case: unittest.TestCase) -> dict[str, str]:
+    """The environment for a run that reads ALICE-Law: from the local mirror only, with git held to the file
+    protocol (a fetch from the network fails at once). The mirror is PUBLIC_TEXT_LAW when it is set (it must be a
+    file:// directory), otherwise the one these tests build themselves; a mirror that cannot be had fails the test"""
+    law = os.environ.get("PUBLIC_TEXT_LAW", "")
+    if law:
+        if not law.startswith("file://") or not Path(law[len("file://"):]).is_dir():
+            case.fail(f"PUBLIC_TEXT_LAW={law!r} is not a file:// mirror: build one with "
+                      f"`scripts/public_text.sh mirror <dir> $(python3 scripts/test_public_text.py --law-revs)` "
+                      f"and set PUBLIC_TEXT_LAW=file://<dir>, or leave it unset and the tests build it")
+    else:
+        try:
+            law = own_mirror()
+        except MirrorUnavailable as e:
+            case.fail(str(e))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["PUBLIC_TEXT_LAW"] = law
+    env["GIT_ALLOW_PROTOCOL"] = "file"
+    return env
+
+
 def plant_repo(source: Path, r: Path, settings: bool) -> None:
     """A repository at `r` with the script and the pin of `source`. With `settings`, the pin as it
     is and `source`'s `.public-text.toml` (which the pin's config-sha256 line approves); without,
@@ -113,14 +201,14 @@ def plant_repo(source: Path, r: Path, settings: bool) -> None:
 class Planted(unittest.TestCase):
     """The checker at this repository's pin, on a repository with and without a planted
     note link, in the tree and in a commit message, and the integrity of what is fetched
-    (fetches ALICE-Law)."""
+    (reads ALICE-Law from the local mirror)."""
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="public-text-planted-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.r = self.tmp / "r"
         plant_repo(ROOT, self.r, settings=False)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env = mirror_env(self)
 
     def commit(self, message: str = "c") -> None:
         git("add", "-A", cwd=self.r)
@@ -128,7 +216,7 @@ class Planted(unittest.TestCase):
 
     def run_script(self, base: str) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", "scripts/public_text.sh", base], cwd=self.r, capture_output=True,
-                              text=True, env=self.env, timeout=300)
+                              text=True, env=self.env, timeout=60)
 
     def check(self) -> subprocess.CompletedProcess:
         self.commit()
@@ -187,7 +275,7 @@ class Planted(unittest.TestCase):
         self.commit("feature")
         env = dict(self.env, PUBLIC_TEXT_BRANCH="feature")
         return subprocess.run(["bash", "scripts/public_text.sh", "new"], cwd=self.r, capture_output=True, text=True,
-                              env=env, timeout=300)
+                              env=env, timeout=60)
 
     def test_new_with_a_pin_before_new_since_names_the_pin_move(self) -> None:
         # the pinned checker has no --new-since: not an argparse error, but the revision the pin must move to
@@ -213,7 +301,7 @@ class SettingsApproval(unittest.TestCase):
     """A pin with a third line `config-sha256 <sha256>` approves the settings file
     `.public-text.toml` with that hash. A source shaped that way (this repository's checker
     revision and SHA-256, settings of the test's own) is planted, so the copy of the settings and
-    the checker's comparison are both exercised in every repository (fetches ALICE-Law)."""
+    the checker's comparison are both exercised in every repository (reads ALICE-Law from the local mirror)."""
 
     SETTINGS = "[public-text]\n"
 
@@ -228,13 +316,13 @@ class SettingsApproval(unittest.TestCase):
             f"rev {rev}\nsha256 {checker}\nconfig-sha256 {approved}\n")
         (self.source / ".public-text.toml").write_text(self.SETTINGS)
         self.r = self.tmp / "r"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env = mirror_env(self)
 
     def check(self) -> subprocess.CompletedProcess:
         git("add", "-A", cwd=self.r)
         git("commit", "-qm", "c", cwd=self.r)
         return subprocess.run(["bash", "scripts/public_text.sh", "HEAD"], cwd=self.r, capture_output=True,
-                              text=True, env=self.env, timeout=300)
+                              text=True, env=self.env, timeout=60)
 
     def test_a_pin_that_approves_the_copied_settings_is_clean(self) -> None:
         plant_repo(self.source, self.r, settings=True)
@@ -336,5 +424,92 @@ class NewSince(unittest.TestCase):
         self.assertIn("none was fetched", p.stderr)
 
 
+class FetchDeadline(unittest.TestCase):
+    """A fetch of ALICE-Law that never finishes (a local listener that accepts and never answers) is stopped after
+    PUBLIC_TEXT_FETCH_SECONDS with a message and exit 2, for the check, for `mirror` and for the tests' own build of
+    the mirror; and with git held to the file protocol, the network URL fails at once (what keeps `Planted` off the
+    network)"""
+
+    SECONDS = 2
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="public-text-deadline-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.r = self.tmp / "r"
+        (self.r / "scripts").mkdir(parents=True)
+        (self.r / ".github").mkdir()
+        shutil.copy(SCRIPT, self.r / "scripts" / "public_text.sh")
+        git("init", "-q", "-b", "main", cwd=self.r)
+        (self.r / ".github" / "public-text-pin").write_text(GOOD_PIN)
+        git("add", "-A", cwd=self.r)
+        git("commit", "-qm", "c", cwd=self.r)
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(self.listener.close)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.held: list[socket.socket] = []
+        self.addCleanup(lambda: [c.close() for c in self.held])
+        threading.Thread(target=self.accept_and_hold, daemon=True).start()
+        port = self.listener.getsockname()[1]
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp), GIT_ALLOW_PROTOCOL="file:http",
+                        PUBLIC_TEXT_LAW=f"http://127.0.0.1:{port}/ALICE-Law",
+                        PUBLIC_TEXT_FETCH_SECONDS=str(self.SECONDS))
+
+    def accept_and_hold(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+
+    def run_timed(self, *args: str, env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, float]:
+        t = time.monotonic()
+        p = subprocess.run(["bash", "scripts/public_text.sh", *args], cwd=self.r, capture_output=True, text=True,
+                           env=env or self.env, timeout=30)
+        return p, time.monotonic() - t
+
+    def test_a_fetch_that_never_answers_is_stopped_with_a_message(self) -> None:
+        p, took = self.run_timed("HEAD")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn(f"did not finish in {self.SECONDS} s (PUBLIC_TEXT_FETCH_SECONDS): stopped", p.stderr)
+        self.assertGreaterEqual(took, self.SECONDS)
+        self.assertLess(took, self.SECONDS + 15)
+        self.assertGreater(len(self.held), 0, "the fetch never reached the listener: nothing was measured")
+
+    def test_mirror_stops_the_same_way(self) -> None:
+        p, _ = self.run_timed("mirror", str(self.tmp / "law.git"), "a" * 40)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn(f"did not finish in {self.SECONDS} s", p.stderr)
+        self.assertGreater(len(self.held), 0, "the fetch never reached the listener: nothing was measured")
+
+    def test_the_tests_own_mirror_build_stops_the_same_way(self) -> None:
+        t = time.monotonic()
+        with self.assertRaises(MirrorUnavailable) as e:
+            build_mirror(self.tmp / "own.git", source=self.env["PUBLIC_TEXT_LAW"], seconds=str(self.SECONDS))
+        self.assertIn(f"did not finish in {self.SECONDS} s (PUBLIC_TEXT_FETCH_SECONDS): stopped", str(e.exception))
+        self.assertLess(time.monotonic() - t, self.SECONDS + 15)
+        self.assertGreater(len(self.held), 0, "the fetch never reached the listener: nothing was measured")
+
+    def test_a_network_url_fails_at_once_when_git_is_held_to_files(self) -> None:
+        env = dict(self.env, GIT_ALLOW_PROTOCOL="file", PUBLIC_TEXT_FETCH_SECONDS="20",
+                   PUBLIC_TEXT_LAW="https://github.com/ext-sakamoro/ALICE-Law")
+        p, took = self.run_timed("HEAD", env=env)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("did not finish", p.stderr)
+        self.assertLess(took, 10)
+
+    def test_a_deadline_that_is_not_a_number_exits_2(self) -> None:
+        for value in ("0", "-1", "x", "1.5"):
+            with self.subTest(value=value):
+                p, _ = self.run_timed("HEAD", env=dict(self.env, PUBLIC_TEXT_FETCH_SECONDS=value))
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("needs a whole number of seconds above 0", p.stderr)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--law-revs"]:
+        print(" ".join(law_revs()))
+        sys.exit(0)
     unittest.main()
